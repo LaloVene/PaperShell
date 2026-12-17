@@ -1,14 +1,15 @@
 import GObject from "gi://GObject";
 import Cairo from "cairo";
 import St from "gi://St";
-import Clutter from "gi://Clutter";
 import Gio from "gi://Gio";
+import Meta from "gi://Meta";
 import Shell from "gi://Shell";
 
 import {
   Extension,
   gettext as _,
 } from "resource:///org/gnome/shell/extensions/extension.js";
+import * as Layout from "resource:///org/gnome/shell/ui/layout.js";
 import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import {
   QuickToggle,
@@ -49,7 +50,7 @@ const NOISE_TILE_SIZE = 256;
 
 const PaperShellNoiseOverlay = GObject.registerClass(
   class PaperShellNoiseOverlay extends St.DrawingArea {
-    _init() {
+    _init(noisePattern = null) {
       super._init({
         reactive: false,
         can_focus: false,
@@ -57,59 +58,11 @@ const PaperShellNoiseOverlay = GObject.registerClass(
         y: 0,
       });
 
-      this._noiseTile = null;
-      this._noisePattern = null;
+      this._noisePattern = noisePattern;
     }
 
-    _destroyNoiseResources() {
-      this._noisePattern = null;
-
-      if (!this._noiseTile)
-        return;
-
-      this._noiseTile.finish();
-      this._noiseTile = null;
-    }
-
-    ensureNoiseTile(brightness = 0.5, forceRebuild = false) {
-      if (this._noisePattern && !forceRebuild)
-        return;
-
-      this._destroyNoiseResources();
-
-      const surface = new Cairo.ImageSurface(
-        Cairo.Format.ARGB32,
-        NOISE_TILE_SIZE,
-        NOISE_TILE_SIZE,
-      );
-      const cr = new Cairo.Context(surface);
-
-      cr.setOperator(Cairo.Operator.CLEAR);
-      cr.paint();
-      cr.setOperator(Cairo.Operator.OVER);
-
-      const clampedBrightness = Math.max(0, Math.min(1, brightness));
-      const spread = 0.35;
-
-      for (let y = 0; y < NOISE_TILE_SIZE; y++) {
-        for (let x = 0; x < NOISE_TILE_SIZE; x++) {
-          const jitter = (Math.random() - 0.5) * spread;
-          const shade = Math.max(0, Math.min(1, clampedBrightness + jitter));
-          cr.setSourceRGBA(shade, shade, shade, 1);
-
-          cr.rectangle(x, y, 1, 1);
-          cr.fill();
-        }
-      }
-
-      cr.$dispose();
-      surface.flush();
-
-      const pattern = new Cairo.SurfacePattern(surface);
-      pattern.setExtend(Cairo.Extend.REPEAT);
-
-      this._noiseTile = surface;
-      this._noisePattern = pattern;
+    setNoisePattern(noisePattern) {
+      this._noisePattern = noisePattern;
       this.queue_repaint();
     }
 
@@ -125,7 +78,7 @@ const PaperShellNoiseOverlay = GObject.registerClass(
     }
 
     vfunc_destroy() {
-      this._destroyNoiseResources();
+      this._noisePattern = null;
       super.vfunc_destroy();
     }
   },
@@ -133,7 +86,10 @@ const PaperShellNoiseOverlay = GObject.registerClass(
 
 export default class PaperShellExtension extends Extension {
   enable() {
-    this._overlay = null;
+    this._overlays = [];
+    this._noiseTile = null;
+    this._noisePattern = null;
+    this._unredirectDisabled = false;
     // Load settings database
     this._settings = this.getSettings();
 
@@ -165,13 +121,18 @@ export default class PaperShellExtension extends Extension {
     this._brightnessChangedId = this._settings.connect(
       "changed::noise-brightness",
       () => {
-        if (this._overlay) {
-          this._overlay.ensureNoiseTile(
+        if (this._overlays.length > 0) {
+          this._ensureNoiseTile(
             this._settings.get_double("noise-brightness"),
             true,
           );
         }
       },
+    );
+
+    this._hideFullscreenId = this._settings.connect(
+      "changed::hide-in-fullscreen",
+      () => this._updateFullscreenVisibility(),
     );
 
     // NIGHT LIGHT SYNC
@@ -192,18 +153,17 @@ export default class PaperShellExtension extends Extension {
 
     // FULLSCREEN DETECTION
     this._fullscreenId = global.display.connect("in-fullscreen-changed", () => {
-      if (!this._overlay || !this._settings.get_boolean("enabled-state"))
-        return;
-
-      let focusWindow = global.display.get_focus_window();
-      let isFullscreen = focusWindow ? focusWindow.is_fullscreen() : false;
-
-      if (isFullscreen && this._settings.get_boolean("hide-in-fullscreen")) {
-        this._overlay.hide();
-      } else {
-        this._overlay.show();
-      }
+      this._updateFullscreenVisibility();
     });
+
+    this._monitorsChangedId = Main.layoutManager.connect(
+      "monitors-changed",
+      () => {
+        if (this._settings.get_boolean("enabled-state")) {
+          this._rebuildOverlays();
+        }
+      },
+    );
 
     // Enable overlay if the saved state is enabled
     if (this._settings.get_boolean("enabled-state")) {
@@ -234,8 +194,12 @@ export default class PaperShellExtension extends Extension {
       this._settings.disconnect(this._opacityChangedId);
     if (this._brightnessChangedId)
       this._settings.disconnect(this._brightnessChangedId);
+    if (this._hideFullscreenId)
+      this._settings.disconnect(this._hideFullscreenId);
     if (this._nightLightId) this._colorSettings.disconnect(this._nightLightId);
     if (this._fullscreenId) global.display.disconnect(this._fullscreenId);
+    if (this._monitorsChangedId)
+      Main.layoutManager.disconnect(this._monitorsChangedId);
 
     this.disableOverlay();
 
@@ -248,41 +212,162 @@ export default class PaperShellExtension extends Extension {
     this._colorSettings = null;
   }
 
-  enableOverlay() {
-    if (this._overlay) return;
+  _destroyNoiseResources() {
+    this._noisePattern = null;
 
-    this._overlay = new PaperShellNoiseOverlay();
-    this._overlay.ensureNoiseTile(
-      this._settings.get_double("noise-brightness"),
-    );
+    for (const { overlay } of this._overlays) {
+      overlay.setNoisePattern(null);
+    }
 
-    // Binds the overlay to all monitors
-    this._overlay.add_constraint(
-      new Clutter.BindConstraint({
-        source: global.stage,
-        coordinate: Clutter.BindCoordinate.ALL,
-      }),
-    );
+    if (!this._noiseTile) return;
 
-    Main.layoutManager.uiGroup.add_child(this._overlay);
-    Shell.util_set_hidden_from_pick(this._overlay, true);
-
-    // Fetch saved opacity
-    this.setOpacity(this._settings.get_double("opacity"));
+    this._noiseTile.finish();
+    this._noiseTile = null;
   }
 
-  disableOverlay() {
-    if (this._overlay) {
-      this._overlay.destroy();
-      this._overlay = null;
+  _ensureNoiseTile(brightness = 0.5, forceRebuild = false) {
+    if (this._noisePattern && !forceRebuild) return;
+
+    this._destroyNoiseResources();
+
+    const surface = new Cairo.ImageSurface(
+      Cairo.Format.ARGB32,
+      NOISE_TILE_SIZE,
+      NOISE_TILE_SIZE,
+    );
+    const cr = new Cairo.Context(surface);
+
+    cr.setOperator(Cairo.Operator.CLEAR);
+    cr.paint();
+    cr.setOperator(Cairo.Operator.OVER);
+
+    const clampedBrightness = Math.max(0, Math.min(1, brightness));
+    const spread = 0.35;
+
+    for (let y = 0; y < NOISE_TILE_SIZE; y++) {
+      for (let x = 0; x < NOISE_TILE_SIZE; x++) {
+        const jitter = (Math.random() - 0.5) * spread;
+        const shade = Math.max(0, Math.min(1, clampedBrightness + jitter));
+        cr.setSourceRGBA(shade, shade, shade, 1);
+
+        cr.rectangle(x, y, 1, 1);
+        cr.fill();
+      }
+    }
+
+    cr.$dispose();
+    surface.flush();
+
+    const pattern = new Cairo.SurfacePattern(surface);
+    pattern.setExtend(Cairo.Extend.REPEAT);
+    pattern.setFilter(Cairo.Filter.NEAREST);
+
+    this._noiseTile = surface;
+    this._noisePattern = pattern;
+
+    for (const { overlay } of this._overlays) {
+      overlay.setNoisePattern(this._noisePattern);
     }
   }
 
+  _destroyOverlays() {
+    for (const { overlay } of this._overlays) {
+      overlay.destroy();
+    }
+    this._overlays = [];
+  }
+
+  _rebuildOverlays() {
+    this._destroyOverlays();
+
+    if (!this._settings || !this._settings.get_boolean("enabled-state"))
+      return;
+
+    this._ensureNoiseTile(this._settings.get_double("noise-brightness"));
+
+    // Create one overlay per monitor so each StageView gets its own appropriately
+    // scaled texture and stays in sync across monitor changes.
+    const monitors = Main.layoutManager.monitors;
+    for (let index = 0; index < monitors.length; index++) {
+      const overlay = new PaperShellNoiseOverlay(this._noisePattern);
+      overlay.add_constraint(new Layout.MonitorConstraint({ index }));
+
+      Main.layoutManager.uiGroup.add_child(overlay);
+      Shell.util_set_hidden_from_pick(overlay, true);
+
+      this._overlays.push({ overlay, monitorIndex: index });
+    }
+
+    this.setOpacity(this._settings.get_double("opacity"));
+    this._updateFullscreenVisibility();
+  }
+
+  _setUnredirectDisabled(disabled) {
+    if (this._unredirectDisabled === disabled) return;
+    this._unredirectDisabled = disabled;
+
+    // GNOME 48+ exposes disable_unredirect/enable_unredirect on global.compositor;
+    // older supported versions (46-47) use Meta.*_unredirect_for_display.
+    if (typeof global.compositor?.disable_unredirect === "function") {
+      if (disabled) {
+        global.compositor.disable_unredirect();
+      } else {
+        global.compositor.enable_unredirect();
+      }
+    } else if (typeof Meta.disable_unredirect_for_display === "function") {
+      if (disabled) {
+        Meta.disable_unredirect_for_display(global.display);
+      } else {
+        Meta.enable_unredirect_for_display(global.display);
+      }
+    }
+  }
+
+  _updateFullscreenVisibility() {
+    if (!this._settings || !this._settings.get_boolean("enabled-state")) {
+      this._setUnredirectDisabled(false);
+      return;
+    }
+
+    const hideInFullscreen = this._settings.get_boolean("hide-in-fullscreen");
+    let hasVisibleOverlay = false;
+
+    for (const { overlay, monitorIndex } of this._overlays) {
+      const monitor = Main.layoutManager.monitors[monitorIndex];
+      const isFullscreen = monitor ? monitor.inFullscreen : false;
+
+      if (hideInFullscreen && isFullscreen) {
+        overlay.hide();
+      } else {
+        overlay.show();
+        hasVisibleOverlay = true;
+      }
+    }
+
+    // Prevent Mutter from bypassing uiGroup via fullscreen unredirect / direct scanout
+    // while at least one noise overlay is visible.
+    this._setUnredirectDisabled(hasVisibleOverlay);
+  }
+
+  enableOverlay() {
+    if (this._overlays.length > 0) return;
+
+    this._rebuildOverlays();
+  }
+
+  disableOverlay() {
+    this._setUnredirectDisabled(false);
+    this._destroyOverlays();
+    this._destroyNoiseResources();
+  }
+
   setOpacity(value) {
-    if (this._overlay) {
-      // Prevents the screen from becoming 100% opaque/black.
-      let safeOpacity = value * 0.5;
-      this._overlay.opacity = Math.floor(safeOpacity * 255);
+    // Prevents the screen from becoming 100% opaque/black.
+    let safeOpacity = value * 0.5;
+    let actorOpacity = Math.floor(safeOpacity * 255);
+
+    for (const { overlay } of this._overlays) {
+      overlay.opacity = actorOpacity;
     }
   }
 }
